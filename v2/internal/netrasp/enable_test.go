@@ -13,8 +13,8 @@ type fakeEnableConn struct {
 	recvIdx int
 }
 
-func (f *fakeEnableConn) Dial(ctx context.Context) error          { return nil }
-func (f *fakeEnableConn) Close(ctx context.Context) error         { return nil }
+func (f *fakeEnableConn) Dial(ctx context.Context) error  { return nil }
+func (f *fakeEnableConn) Close(ctx context.Context) error { return nil }
 func (f *fakeEnableConn) Send(ctx context.Context, command string) error {
 	f.sent = append(f.sent, command)
 	return nil

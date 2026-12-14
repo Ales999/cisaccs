@@ -24,9 +24,9 @@ func SetMoreOutputConnectInfo(moreDebug bool) {
 }
 
 type CisAccount struct {
-	initated    bool   // Инициализировано через New(...)
-	cisFileName string // Файл с именами хостов, с указанием группы (hosts.yaml)
-	pwdFileName string // Файл с акаунтами и паролями, по группам (groups.yaml)
+	initated    bool       // Инициализировано через New(...)
+	cisFileName string     // Файл с именами хостов, с указанием группы (hosts.yaml)
+	pwdFileName string     // Файл с акаунтами и паролями, по группам (groups.yaml)
 	cndMu       sync.Mutex // Синхронизирует доступ к кешу cnd при параллельных подключениях
 	cnd         *namedevs.CiscoNameDevs
 }
@@ -66,8 +66,20 @@ func (ca *CisAccount) GetIfaceByHost(host string) (string, error) {
 	return ca.cnd.Iface, nil
 }
 
-// OneCisExecuteSsh - выполнить набор команд на одном хосте.
-func (ca *CisAccount) OneCisExecuteSsh(hostName string, port int, cmds []string, connectTimeOut ...int) ([]string, error) {
+// CisCmdResult - результат выполнения одной команды в OneCisExecuteSshPerCmd.
+type CisCmdResult struct {
+	Cmd   string   // сама команда
+	Lines []string // вывод одной команды (массив строк)
+	Err   error    // ошибка выполнения именно этой команды (nil при успехе)
+}
+
+// OneCisExecuteSshPerCmd - выполнить набор команд на одном хосте в рамках
+// ОДНОГО SSH-соединения, сохранив выводы команд по отдельности.
+//
+// Ошибка выполнения отдельной команды не прерывает остальные: она фиксируется
+// в CisCmdResult.Err соответствующего результата, а Lines остаётся пустым.
+// Возвращаемая ошибка — только фатальные случаи (хост, аккаунт, Dial, Enable).
+func (ca *CisAccount) OneCisExecuteSshPerCmd(hostName string, port int, cmds []string, connectTimeOut ...int) ([]CisCmdResult, error) {
 
 	// Приведем имя хоста к прописным буквам
 	hostName = strings.ToLower(strings.TrimSpace(hostName))
@@ -75,7 +87,7 @@ func (ca *CisAccount) OneCisExecuteSsh(hostName string, port int, cmds []string,
 		return nil, errors.New("host name is empty")
 	}
 
-	var outs []string // результат работы выполнения на cisco
+	var results []CisCmdResult
 	// Если необязательный параметр не указан то будем использовать его
 	var dialTimeout = 30
 	if len(connectTimeOut) > 0 {
@@ -84,20 +96,20 @@ func (ca *CisAccount) OneCisExecuteSsh(hostName string, port int, cmds []string,
 
 	// Проверка на корректность
 	if !ca.initated {
-		return outs, errors.New("not create this struct by NewCisAccount func")
+		return results, errors.New("not create this struct by NewCisAccount func")
 	}
 
 	var cnd namedevs.CiscoNameDevs
 	// Если имя устройства не совпадает с именем в кеше то запросим ещё раз.
-	// Доступ к кешу cnd защищён mutex — OneCisExecuteSsh может вызываться из
-	// разных goroutines параллельно.
+	// Доступ к кешу cnd защищён mutex — метод может вызываться из разных
+	// goroutines параллельно.
 	ca.cndMu.Lock()
 	if ca.cnd == nil || !strings.EqualFold(ca.cnd.NameDev, hostName) {
 		// Запросим данные о хосте по  его имени
 		hstData, err := cnd.GetHostDataByHostName(ca.cisFileName, hostName)
 		if err != nil {
 			ca.cndMu.Unlock()
-			return outs, err
+			return results, err
 		}
 		ca.cnd = (*namedevs.CiscoNameDevs)(hstData)
 	}
@@ -105,7 +117,7 @@ func (ca *CisAccount) OneCisExecuteSsh(hostName string, port int, cmds []string,
 	hstAccount, found := hostdata.GetHostAccountByGroupName(ca.pwdFileName, ca.cnd.Group)
 	if !found {
 		ca.cndMu.Unlock()
-		return outs, fmt.Errorf("error: not found account %s", hostName)
+		return results, fmt.Errorf("error: not found account %s", hostName)
 	}
 	hostIp := ca.cnd.HostIp
 	ca.cndMu.Unlock()
@@ -124,14 +136,14 @@ func (ca *CisAccount) OneCisExecuteSsh(hostName string, port int, cmds []string,
 		netrasp.WithInsecureIgnoreHostKey(),
 	)
 	if err != nil {
-		return outs, fmt.Errorf("unable to init config: %v", err)
+		return results, fmt.Errorf("unable to init config: %v", err)
 	}
 	ctx, cancelOpen := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancelOpen()
 
 	err = device.Dial(ctx)
 	if err != nil {
-		return outs, fmt.Errorf("unable to connect: %v", err)
+		return results, fmt.Errorf("unable to connect: %v", err)
 	}
 	defer device.Close(context.Background())
 
@@ -141,27 +153,40 @@ func (ca *CisAccount) OneCisExecuteSsh(hostName string, port int, cmds []string,
 	// TODO: If user is privilege 15 - not need enable
 	err = device.Enable(ctx)
 	if err != nil {
-		return outs, fmt.Errorf("unable to Enable command: %v", err)
+		return results, fmt.Errorf("unable to Enable command: %v", err)
 	}
 
-	ctx, cancelRun := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancelRun()
-	/*
-		if CisDebug {
-			fmt.Println(" - Done")
-		}
-	*/
 	for _, sendCommand := range cmds {
-		output, err := device.Run(ctx, sendCommand)
+		res := CisCmdResult{Cmd: sendCommand}
+		// Таймаут per-command: длинные команды на ядре (например sh cdp entry *)
+		// не должны обрезаться общим таймаутом на весь набор команд.
+		ctxRun, cancelRun := context.WithTimeout(context.Background(), 120*time.Second)
+		output, err := device.Run(ctxRun, sendCommand)
+		cancelRun()
 		if err != nil {
 			fmt.Printf("unable to run command: %v\n", err)
-			continue
+			res.Err = err
+		} else {
+			res.Lines = utils.ConvMultiStrToArrayStr(output)
 		}
-		multiouts := utils.ConvMultiStrToArrayStr(output)
-		outs = append(outs, multiouts...)
+		results = append(results, res)
 	}
-	device.Close(ctx)
+	device.Close(context.Background())
 
+	return results, nil
+}
+
+// OneCisExecuteSsh - выполнить набор команд на одном хосте.
+func (ca *CisAccount) OneCisExecuteSsh(hostName string, port int, cmds []string, connectTimeOut ...int) ([]string, error) {
+
+	results, err := ca.OneCisExecuteSshPerCmd(hostName, port, cmds, connectTimeOut...)
+	if err != nil {
+		return nil, err
+	}
+	var outs []string
+	for _, res := range results {
+		outs = append(outs, res.Lines...)
+	}
 	return outs, nil
 }
 
