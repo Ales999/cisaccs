@@ -1,13 +1,13 @@
 module github.com/ales999/cisaccs
 
 // go-git supports the last 3 stable Go versions.
-go 1.26.0
+go 1.27.0
 
 require (
 	github.com/knadh/koanf/parsers/yaml v1.1.1
 	github.com/knadh/koanf/providers/file v1.2.1
 	github.com/knadh/koanf/v2 v2.4.1
-	golang.org/x/crypto v0.61.0
+	golang.org/x/crypto v0.62.0
 )
 
 require (
